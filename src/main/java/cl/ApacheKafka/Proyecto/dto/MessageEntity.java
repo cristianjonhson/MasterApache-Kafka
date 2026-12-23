@@ -1,8 +1,6 @@
 package cl.ApacheKafka.Proyecto.dto;
 
-import cl.ApacheKafka.Proyecto.utils.JsonConverter;
 import jakarta.persistence.Column;
-import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
@@ -15,8 +13,7 @@ public class MessageEntity {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Convert(converter = JsonConverter.class)
-    @Column(columnDefinition = "json")
+    @Column(nullable = false, length = 4000)
     private String content;
 
 	public Long getId() {
