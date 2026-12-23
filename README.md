@@ -1,389 +1,140 @@
 # MasterApache-Kafka
 
-Proyecto de demostración para Apache Kafka con Spring Boot que implementa un sistema de mensajería con productor y consumidor, utilizando persistencia en base de datos H2.
+Aplicacion de demostracion de mensajeria con Spring Boot, Spring Kafka y persistencia H2. La fase de estabilizacion implementa el flujo:
 
-## 📋 Descripción
-
-Este proyecto es una aplicación Spring Boot que demuestra la integración con Apache Kafka para el procesamiento de mensajes en tiempo real. Los mensajes recibidos a través de Kafka son consumidos y almacenados en una base de datos H2 embebida.
-
-## 🏗️ Arquitectura del Proyecto
-
-### Estructura de Carpetas
-
-```
-MasterApache-Kafka/
-├── docker/
-│   └── docker-compose.yml          # Configuración de Kafka y Zookeeper
-├── src/
-│   ├── main/
-│   │   ├── java/
-│   │   │   └── cl/
-│   │   │       └── ApacheKafka/
-│   │   │           └── Proyecto/
-│   │   │               ├── MasterApacheKafkaApplication.java  # Clase principal
-│   │   │               ├── config/
-│   │   │               │   └── KafkaConfig.java               # Configuración de Kafka
-│   │   │               ├── dto/
-│   │   │               │   └── MessageEntity.java             # Entidad de mensaje
-│   │   │               ├── kafka/
-│   │   │               │   └── MessageEntityKafkaConsumer.java # Consumidor Kafka
-│   │   │               ├── repository/
-│   │   │               │   └── IMessageRepository.java        # Repositorio JPA
-│   │   │               └── service/
-│   │   │                   └── MessageService.java            # Servicio de negocio
-│   │   └── resources/
-│   │       └── application.properties                         # Configuración de la aplicación
-│   └── test/
-│       └── java/
-│           └── cl/
-│               └── ApacheKafka/
-│                   └── Proyecto/
-│                       └── MasterApacheKafkaApplicationTests.java
-├── mvnw                                                        # Maven Wrapper (Unix)
-├── mvnw.cmd                                                    # Maven Wrapper (Windows)
-└── pom.xml                                                     # Configuración Maven
+```text
+MessageKafkaProducer -> Kafka -> MessageKafkaConsumer -> MessageService -> H2
 ```
 
-### Componentes Principales
+## Tecnologias
 
-- **Config**: Configuración de beans de Kafka (Producer Factory, Consumer Factory)
-- **DTO**: Entidades de transferencia de datos y persistencia
-- **Kafka**: Consumidores y productores de mensajes Kafka
-- **Repository**: Capa de acceso a datos con Spring Data JPA
-- **Service**: Lógica de negocio para procesamiento de mensajes
+| Tecnologia | Version o alcance |
+|---|---|
+| Java | 17 |
+| Spring Boot | 3.2.4 |
+| Spring Kafka | Version gestionada por Spring Boot 3.2.4 |
+| Maven | Maven Wrapper o Maven instalado |
+| Persistencia | Spring Data JPA con H2 |
+| Kafka local | Docker Compose con ZooKeeper y Kafka |
+| Pruebas Kafka | `spring-kafka-test` con Embedded Kafka |
 
-## 🔧 Tecnologías y Versiones
+No se incorporan en esta fase Apache Camel, Kafka Streams, Debezium, Kafka Connect, Schema Registry ni KRaft.
 
-| Tecnología | Versión |
-|-----------|---------|
-| **Java** | 17 |
-| **Spring Boot** | 3.2.4 |
-| **Spring Kafka** | (incluido en Spring Boot 3.2.4) |
-| **Maven** | 3.9.5 |
-| **H2 Database** | (runtime) |
-| **Apache Kafka** | Latest (via Docker) |
-| **Zookeeper** | Latest (via Docker) |
-| **Lombok** | (incluido en Spring Boot) |
+## Arquitectura
 
-### Dependencias Principales
+`MessageEvent` es el contrato inmutable de mensajeria. `MessageEntity` es exclusivamente la entidad JPA de persistencia. El consumer no accede directamente al repositorio: delega en `MessageService`.
 
-```xml
-<!-- Spring Boot & Web -->
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-web</artifactId>
-</dependency>
+```plantuml
+@startuml
+actor ProducerClient
+component MessageKafkaProducer
+queue Kafka
+component MessageKafkaConsumer
+component MessageService
+database H2
 
-<!-- Spring Kafka -->
-<dependency>
-    <groupId>org.springframework.kafka</groupId>
-    <artifactId>spring-kafka</artifactId>
-</dependency>
-
-<!-- Spring Data JPA -->
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-data-jpa</artifactId>
-</dependency>
-
-<!-- H2 Database -->
-<dependency>
-    <groupId>com.h2database</groupId>
-    <artifactId>h2</artifactId>
-</dependency>
-
-<!-- JSON Serialization -->
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-json</artifactId>
-</dependency>
+ProducerClient --> MessageKafkaProducer : MessageEvent
+MessageKafkaProducer --> Kafka : JSON
+Kafka --> MessageKafkaConsumer : JSON -> MessageEvent
+MessageKafkaConsumer --> MessageService : saveMessage
+MessageService --> H2 : MessageEntity
+@enduml
 ```
 
-## 📦 Requisitos Previos
+La clase principal solo inicia Spring Boot. Los componentes Kafka son administrados mediante component scanning; no existen beans manuales duplicados.
 
-Antes de ejecutar el proyecto, asegúrate de tener instalado:
+## Contrato JSON
 
-1. **Java 17** o superior
-   ```bash
-   java -version
-   ```
+El evento minimo es:
 
-2. **Maven 3.6+** (opcional, el proyecto incluye Maven Wrapper)
-   ```bash
-   mvn -version
-   ```
+```json
+{"content":"hello"}
+```
 
-3. **Docker y Docker Compose** (para ejecutar Kafka y Zookeeper)
-   ```bash
-   docker --version
-   docker-compose --version
-   ```
+El producer utiliza `JsonSerializer<MessageEvent>` y el consumer utiliza `JsonDeserializer<MessageEvent>`. Las claves Kafka son `String`. Los paquetes confiables del deserializador estan restringidos a `cl.ApacheKafka.Proyecto.kafka`.
 
-## 🚀 Instalación y Ejecución
+Los mensajes historicos eran `String` y pertenecian a las clases eliminadas `KafkaProducer` y `KafkaConsumer`. No se reutilizan automaticamente porque no tienen el contrato tipado actual.
 
-### 1. Clonar el Repositorio
+## Configuracion Kafka
+
+La configuracion principal esta en `src/main/resources/application.properties`:
+
+```properties
+spring.kafka.bootstrap-servers=localhost:9092
+app.kafka.topic-name=test-topic
+app.kafka.consumer-group=message-consumer-group
+```
+
+El topic local se crea mediante Docker Compose. El consumer usa el mismo group configurado en `app.kafka.consumer-group`.
+
+## Ejecucion local
+
+Requisitos:
+
+- Java 17.
+- Docker y Docker Compose para Kafka local.
+- Maven instalado o Maven Wrapper.
+
+Iniciar Kafka:
 
 ```bash
-git clone https://github.com/cristianjonhson/MasterApache-Kafka.git
-cd MasterApache-Kafka
+docker compose -f docker/docker-compose.yml up -d
 ```
 
-### 2. Iniciar Kafka y Zookeeper
-
-Desde la raíz del proyecto, ejecuta:
+Compilar y ejecutar:
 
 ```bash
-cd docker
-docker-compose up -d
-```
-
-Esto iniciará:
-- **Zookeeper** en el puerto `2181`
-- **Kafka** en el puerto `9092`
-- **Topic creado automáticamente**: `test-topic`
-
-Para verificar que los contenedores están corriendo:
-
-```bash
-docker-compose ps
-```
-
-### 3. Compilar el Proyecto
-
-#### Con Maven Wrapper (Recomendado):
-
-**En Unix/Linux/macOS:**
-```bash
-./mvnw clean install
-```
-
-**En Windows:**
-```bash
-mvnw.cmd clean install
-```
-
-#### Con Maven instalado:
-```bash
-mvn clean install
-```
-
-### 4. Ejecutar la Aplicación
-
-#### Opción 1: Usando Maven Wrapper
-
-**En Unix/Linux/macOS:**
-```bash
+./mvnw clean package
 ./mvnw spring-boot:run
 ```
 
-**En Windows:**
+Si el sistema no permite ejecutar el wrapper directamente:
+
 ```bash
-mvnw.cmd spring-boot:run
+bash mvnw clean package
+bash mvnw spring-boot:run
 ```
 
-#### Opción 2: Usando Maven instalado
+Alternativamente:
+
 ```bash
+mvn clean package
 mvn spring-boot:run
 ```
 
-#### Opción 3: Ejecutando el JAR compilado
-```bash
-java -jar target/MasterApache-Kafka-0.0.1-SNAPSHOT.jar
-```
+## Pruebas
 
-### 5. Verificar que la Aplicación está Corriendo
+Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON y errores basicos. Las pruebas de persistencia usan H2. La prueba `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka y valida el flujo completo producer -> Kafka -> consumer -> service -> H2.
 
-La aplicación iniciará en el puerto por defecto `8080`. Deberías ver en los logs:
-
-```
-Started MasterApacheKafkaApplication in X.XXX seconds
-```
-
-## 🔍 Configuración
-
-### application.properties
-
-```properties
-# Nombre de la aplicación
-spring.application.name=MasterApache-Kafka
-
-# Configuración de Kafka Consumer
-spring.kafka.bootstrap-servers=localhost:9092
-spring.kafka.consumer.group-id=my-consumer-group
-spring.kafka.consumer.auto-offset-reset=earliest
-spring.kafka.consumer.value-deserializer=org.springframework.kafka.support.serializer.JsonDeserializer
-spring.kafka.consumer.properties.spring.json.trusted.packages=*
-
-# Configuración de Kafka Producer
-spring.kafka.producer.bootstrap-servers=localhost:9092
-spring.kafka.producer.value-serializer=org.springframework.kafka.support.serializer.JsonSerializer
-
-# Topic de Kafka
-spring.kafka.topic-name=test-topic
-
-# Configuración de H2 Database
-spring.datasource.url=jdbc:h2:~/test
-spring.datasource.driverClassName=org.h2.Driver
-spring.datasource.username=sa
-spring.datasource.password=password
-spring.jpa.database-platform=org.hibernate.dialect.H2Dialect
-spring.h2.console.enabled=true
-
-# Hibernate DDL
-spring.jpa.hibernate.ddl-auto=update
-```
-
-### Acceso a la Consola H2
-
-Una vez iniciada la aplicación, puedes acceder a la consola de H2 en:
-
-```
-http://localhost:8080/h2-console
-```
-
-**Credenciales:**
-- **JDBC URL**: `jdbc:h2:~/test`
-- **Username**: `sa`
-- **Password**: `password`
-
-## 📨 Funcionalidades
-
-### Consumidor de Mensajes Kafka
-
-El consumidor está configurado para escuchar el topic `test-topic`:
-
-```java
-@KafkaListener(topics = "test-topic", groupId = "mygroup")
-public void consumeMessageEntity(MessageEntity messageEntity){
-    LOGGER.info("MessageEntity received -> {}", messageEntity.toString());
-}
-```
-
-Los mensajes recibidos son:
-1. Deserializados automáticamente a objetos `MessageEntity`
-2. Registrados en los logs
-3. Almacenados en la base de datos H2
-
-### Productor de Mensajes Kafka
-
-El proyecto incluye la configuración para un productor de Kafka que puede enviar mensajes al topic configurado.
-
-## 🧪 Pruebas
-
-### Ejecutar Tests
+Ejecutar la suite:
 
 ```bash
-./mvnw test
+./mvnw clean test
+./mvnw clean verify
 ```
 
-o
+Las pruebas de integracion no requieren un broker Docker externo.
 
-```bash
-mvn test
-```
+## Decisiones de estabilizacion
 
-### Tests Incluidos
+- Se separo `MessageEvent` de `MessageEntity`.
+- Se elimino la referencia a `JsonConverter`, que nunca existio en el historial.
+- Se implemento un unico `KafkaTemplate<String, MessageEvent>`.
+- Se usa `StringSerializer` para la clave y `JsonSerializer` para el valor.
+- Se centralizaron topic y consumer group en propiedades.
+- Se elimino el bean manual redundante del consumer.
+- Los errores de persistencia se propagan al listener y un error handler explicito evita confirmar silenciosamente el procesamiento.
+- Se reemplazo la prueba inexistente del endpoint `/home` por pruebas de comportamiento real.
+- Se eliminaron dependencias Maven duplicadas o no utilizadas en esta fase.
 
-- **MasterApacheKafkaApplicationTests**: Pruebas de contexto y endpoints
+## Limitaciones y trabajo pendiente
 
-## 🛠️ Comandos Útiles
+- No hay API REST para publicar eventos; el producer se verifica mediante pruebas y puede ser invocado desde codigo Spring.
+- No se implementan DLT, reintentos avanzados, idempotencia ni transacciones Kafka/JPA.
+- H2 se utiliza como persistencia local de demostracion.
+- Docker Compose conserva el stack historico basado en ZooKeeper.
+- No hay seguridad Kafka, observabilidad avanzada ni CI/CD en esta fase.
 
-### Docker Compose
+## Estado de la estabilizacion
 
-```bash
-# Iniciar servicios
-docker-compose up -d
-
-# Ver logs
-docker-compose logs -f
-
-# Detener servicios
-docker-compose down
-
-# Detener y eliminar volúmenes
-docker-compose down -v
-```
-
-### Maven
-
-```bash
-# Limpiar proyecto
-./mvnw clean
-
-# Compilar sin tests
-./mvnw clean install -DskipTests
-
-# Ejecutar tests específicos
-./mvnw test -Dtest=MasterApacheKafkaApplicationTests
-
-# Empaquetar aplicación
-./mvnw package
-```
-
-### Kafka CLI (desde contenedor Docker)
-
-```bash
-# Entrar al contenedor de Kafka
-docker exec -it docker-kafka-1 bash
-
-# Listar topics
-kafka-topics.sh --list --bootstrap-server localhost:9092
-
-# Crear un topic manualmente
-kafka-topics.sh --create --topic mi-topic --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
-
-# Producir mensajes manualmente
-kafka-console-producer.sh --broker-list localhost:9092 --topic test-topic
-
-# Consumir mensajes manualmente
-kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic test-topic --from-beginning
-```
-
-## 🐛 Troubleshooting
-
-### Problema: Kafka no se conecta
-
-**Solución**: Verifica que Docker esté corriendo y que los contenedores estén activos:
-```bash
-docker ps
-```
-
-### Problema: Puerto 9092 ya en uso
-
-**Solución**: Cambia el puerto en `docker-compose.yml` o detén el servicio que está usando el puerto:
-```bash
-lsof -i :9092  # En Unix/Linux/macOS
-netstat -ano | findstr :9092  # En Windows
-```
-
-### Problema: Error de compilación Java
-
-**Solución**: Verifica la versión de Java:
-```bash
-java -version
-```
-Asegúrate de tener Java 17 o superior.
-
-### Problema: Base de datos H2 no accesible
-
-**Solución**: Verifica que `spring.h2.console.enabled=true` esté en `application.properties` y que la aplicación esté corriendo en el puerto 8080.
-
-## 📚 Recursos Adicionales
-
-- [Spring Kafka Documentation](https://spring.io/projects/spring-kafka)
-- [Apache Kafka Documentation](https://kafka.apache.org/documentation/)
-- [Spring Boot Reference](https://docs.spring.io/spring-boot/docs/3.2.4/reference/htmlsingle/)
-- [H2 Database Documentation](https://www.h2database.com/html/main.html)
-
-## 👤 Autor
-
-**Cristian Jonhson**
-- GitHub: [@cristianjonhson](https://github.com/cristianjonhson)
-
-## 📄 Licencia
-
-Este proyecto es un demo/proyecto educativo para demostrar la integración de Spring Boot con Apache Kafka.
-
----
-
-⭐ Si este proyecto te fue útil, no olvides dar una estrella en GitHub!
+La rama `fix/stabilize-kafka-core` conserva Java 17 y Spring Boot 3.2.4. El commit de estabilizacion del nucleo es `629a118`. Los cambios posteriores de documentacion y validacion deben revisarse con la suite completa antes de publicar un Pull Request.
