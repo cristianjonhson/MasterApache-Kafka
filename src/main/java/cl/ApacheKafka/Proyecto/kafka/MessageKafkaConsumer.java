@@ -20,6 +20,6 @@ public class MessageKafkaConsumer {
     @KafkaListener(id = "message-kafka-consumer", topics = "${app.kafka.topic-name}", groupId = "${app.kafka.consumer-group}")
     public void consumeMessage(MessageEvent event) {
         messageService.saveMessage(event);
-        LOGGER.info("MessageEvent persisted -> {}", event);
+        LOGGER.info("MessageEvent persisted");
     }
 }

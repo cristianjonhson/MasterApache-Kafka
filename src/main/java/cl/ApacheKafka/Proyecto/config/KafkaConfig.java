@@ -22,8 +22,14 @@ public class KafkaConfig {
     public ProducerFactory<String, MessageEvent> producerFactory(KafkaProperties kafkaProperties) {
         Map<String, Object> configs = new HashMap<>();
         configs.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaProperties.getBootstrapServers());
+        configs.putAll(kafkaProperties.getProperties());
+        configs.putAll(kafkaProperties.getProducer().getProperties());
         configs.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         configs.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, JsonSerializer.class);
+        configs.put(ProducerConfig.ACKS_CONFIG,
+                kafkaProperties.getProducer().getAcks() == null
+                        ? "all"
+                        : kafkaProperties.getProducer().getAcks());
         return new DefaultKafkaProducerFactory<>(configs);
     }
 

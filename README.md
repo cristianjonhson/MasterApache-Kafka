@@ -6,6 +6,13 @@ Aplicacion de demostracion de mensajeria con Spring Boot, Spring Kafka y persist
 MessageKafkaProducer -> Kafka -> MessageKafkaConsumer -> MessageService -> H2
 ```
 
+La Fase 2 agrega el flujo de entrada HTTP:
+
+```text
+HTTP POST /api/messages -> MessagePublicationService -> MessageKafkaProducer -> Kafka
+                                                   -> MessageKafkaConsumer -> MessageService -> H2
+```
+
 ## Tecnologias
 
 | Tecnologia | Version o alcance |
@@ -63,8 +70,14 @@ La configuracion principal esta en `src/main/resources/application.properties`:
 spring.kafka.bootstrap-servers=localhost:9092
 spring.kafka.consumer.enable-auto-commit=false
 spring.kafka.listener.ack-mode=record
+spring.kafka.producer.acks=all
+spring.kafka.producer.properties.delivery.timeout.ms=10000
+spring.kafka.producer.properties.request.timeout.ms=5000
+spring.kafka.producer.properties.max.block.ms=5000
 app.kafka.topic-name=test-topic
 app.kafka.consumer-group=message-consumer-group
+app.kafka.publication-timeout=10s
+spring.mvc.async.request-timeout=11s
 ```
 
 El topic local se crea mediante Docker Compose. El consumer usa el mismo group configurado en `app.kafka.consumer-group`.
@@ -117,6 +130,41 @@ Ejecutar la suite:
 
 Las pruebas de integracion no requieren un broker Docker externo. La suite debe ejecutarse con Java 17; si el entorno tiene otro Java activo, configure `JAVA_HOME` para esa ejecucion sin convertir una ruta local en requisito del proyecto.
 
+## API REST de publicacion
+
+La Fase 2 expone `POST /api/messages` para publicar un evento Kafka:
+
+```http
+POST /api/messages
+Content-Type: application/json
+```
+
+```json
+{"content":"hello from REST"}
+```
+
+El campo `content` es obligatorio, no puede estar vacio ni contener solo espacios y admite hasta 4000 caracteres. El DTO HTTP es independiente de `MessageEvent` y `MessageEntity`.
+
+Cuando Kafka confirma la publicacion con `acks=all`, la API responde `202 Accepted`:
+
+```json
+{
+  "status":"ACCEPTED",
+  "publicationStatus":"ACKNOWLEDGED",
+  "topic":"test-topic",
+  "partition":0,
+  "offset":12
+}
+```
+
+`202` confirma solamente la publicacion observada por el productor. No confirma que el consumidor haya recibido el evento ni que H2 lo haya persistido. El consumidor y la persistencia pueden ejecutarse de forma concurrente con la respuesta HTTP.
+
+Los errores de entrada y JSON mal formado responden `400` con `publicationStatus=NOT_ATTEMPTED`. Un fallo confirmado del productor responde `503` con `publicationStatus=NOT_CONFIRMED`. Si se agota el limite de 10 segundos esperando la confirmacion, responde `504` con `publicationStatus=UNKNOWN`, porque el timeout no demuestra que Kafka no haya recibido el mensaje. Un fallo inesperado responde `500` sin detalles internos. El `max.block.ms=5000` limita la espera inicial del cliente Kafka y `delivery.timeout.ms=10000` limita la entrega; el timeout HTTP de Spring MVC es de 11 segundos para permitir que la publicacion termine antes del limite de la solicitud.
+
+La API no implementa idempotencia. Un cliente que reintente despues de un timeout puede producir duplicados. No existe URL ni identificador de seguimiento para consultar el procesamiento posterior.
+
+Los logs de publicacion registran topic, particion y offset, pero no el contenido del mensaje. El consumer tambien registra la persistencia sin incluir el payload.
+
 ## Decisiones de estabilizacion
 
 - Se separo `MessageEvent` de `MessageEntity`.
@@ -131,12 +179,14 @@ Las pruebas de integracion no requieren un broker Docker externo. La suite debe 
 
 ## Limitaciones y trabajo pendiente
 
-- No hay API REST para publicar eventos; el producer se verifica mediante pruebas y puede ser invocado desde codigo Spring.
+- La API REST `POST /api/messages` confirma solamente la publicacion Kafka; no ofrece seguimiento del consumo ni de la persistencia.
 - No se implementan DLT, reintentos avanzados, idempotencia ni transacciones Kafka/JPA.
+- La confirmacion del producer usa `acks=all`, `max.block.ms=5000`, `delivery.timeout.ms=10000` y `request.timeout.ms=5000`. El timeout de la API es configurable mediante `app.kafka.publication-timeout` y comienza con 10 segundos.
 - H2 se utiliza como persistencia local de demostracion.
 - Docker Compose conserva el stack historico basado en ZooKeeper.
 - No hay seguridad Kafka, observabilidad avanzada ni CI/CD en esta fase.
 - La prueba de offset demuestra el comportamiento del escenario controlado; no implica exactamente una vez ni ausencia de duplicados. La idempotencia sigue fuera del alcance.
+- La prueba de offset usa un latch para observar la entrada al servicio simulado antes de lanzar la excepcion y detiene el listener antes de consultar el offset. La API deprecated de consulta individual fue reemplazada por `committed(Set<TopicPartition>, Duration)`; la prueba no demuestra recuperacion general del error handler.
 
 ## Estado de la estabilizacion
 
