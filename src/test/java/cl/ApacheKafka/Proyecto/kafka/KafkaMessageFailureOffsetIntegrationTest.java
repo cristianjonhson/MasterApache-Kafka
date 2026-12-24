@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 
 import java.time.Duration;
+import java.util.Set;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -101,7 +102,7 @@ class KafkaMessageFailureOffsetIntegrationTest {
         properties.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
 
         try (KafkaConsumer<String, byte[]> consumer = new KafkaConsumer<>(properties)) {
-            return consumer.committed(topicPartition, Duration.ofSeconds(5));
+            return consumer.committed(Set.of(topicPartition), Duration.ofSeconds(5)).get(topicPartition);
         }
     }
 }
