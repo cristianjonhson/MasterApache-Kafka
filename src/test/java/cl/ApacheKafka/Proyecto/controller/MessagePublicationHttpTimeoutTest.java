@@ -54,6 +54,7 @@ class MessagePublicationHttpTimeoutTest {
         });
 
         try {
+            Instant requestStart = Instant.now();
             MvcResult result = mockMvc.perform(post("/api/messages")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"content\":\"hello\"}"))
@@ -62,11 +63,10 @@ class MessagePublicationHttpTimeoutTest {
 
             org.assertj.core.api.Assertions.assertThat(producerEntered.await(1, TimeUnit.SECONDS)).isTrue();
 
-            Instant responseStart = Instant.now();
             mockMvc.perform(asyncDispatch(result))
                     .andExpect(status().isGatewayTimeout())
                     .andExpect(jsonPath("$.publicationStatus").value("UNKNOWN"));
-            org.assertj.core.api.Assertions.assertThat(Duration.between(responseStart, Instant.now()))
+            org.assertj.core.api.Assertions.assertThat(Duration.between(requestStart, Instant.now()))
                     .isLessThan(Duration.ofSeconds(1));
         } finally {
             releaseProducer.countDown();

@@ -3,6 +3,8 @@ package cl.ApacheKafka.Proyecto.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
@@ -107,6 +109,57 @@ class MessagePublicationServiceTest {
             releaseProducer.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void doesNotStartAQueuedSendAfterItsDeadline() throws Exception {
+        MessageKafkaProducer producer = mock(MessageKafkaProducer.class);
+        CountDownLatch firstProducerEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstProducer = new CountDownLatch(1);
+        when(producer.send(org.mockito.ArgumentMatchers.any(MessageEvent.class))).thenAnswer(invocation -> {
+            MessageEvent event = invocation.getArgument(0);
+            if (event.content().equals("first")) {
+                firstProducerEntered.countDown();
+                releaseFirstProducer.await(1, TimeUnit.SECONDS);
+                return CompletableFuture.completedFuture(sendResult("test-topic", 0, 1));
+            }
+            throw new AssertionError("The queued send should not start after its deadline");
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try {
+            MessagePublicationService service = new MessagePublicationService(
+                    producer, Duration.ofMillis(50), executor);
+            service.publish(new PublishMessageRequest("first"));
+            assertThat(firstProducerEntered.await(1, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<MessagePublicationService.PublicationResult> queued =
+                    service.publish(new PublishMessageRequest("second"));
+            assertThatThrownBy(queued::join)
+                    .hasCauseInstanceOf(java.util.concurrent.TimeoutException.class);
+
+            releaseFirstProducer.countDown();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(1, TimeUnit.SECONDS)).isTrue();
+            verify(producer).send(new MessageEvent("first"));
+            verify(producer, never()).send(new MessageEvent("second"));
+        } finally {
+            releaseFirstProducer.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void turnsExecutorRejectionIntoNotStartedFailure() {
+        MessageKafkaProducer producer = mock(MessageKafkaProducer.class);
+        MessagePublicationService service = new MessagePublicationService(
+                producer, Duration.ofSeconds(1), task -> {
+                    throw new java.util.concurrent.RejectedExecutionException("saturated");
+                });
+
+        assertThatThrownBy(() -> service.publish(new PublishMessageRequest("hello")).join())
+                .hasCauseInstanceOf(MessagePublicationService.PublicationRejectedException.class);
+        org.mockito.Mockito.verifyNoInteractions(producer);
     }
 
     @Test

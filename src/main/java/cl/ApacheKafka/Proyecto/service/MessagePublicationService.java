@@ -3,6 +3,7 @@ package cl.ApacheKafka.Proyecto.service;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -36,9 +37,22 @@ public class MessagePublicationService {
     }
 
     public CompletableFuture<PublicationResult> publish(PublishMessageRequest request) {
-        CompletableFuture<SendResult<String, MessageEvent>> sendFuture = CompletableFuture
-                .supplyAsync(() -> producer.send(new MessageEvent(request.content())), publicationExecutor)
-                .thenCompose(Function.identity());
+        long deadlineNanos = System.nanoTime() + publicationTimeout.toNanos();
+        CompletableFuture<SendResult<String, MessageEvent>> sendFuture;
+        try {
+            sendFuture = CompletableFuture
+                    .supplyAsync(() -> {
+                        // A queued task may outlive the HTTP result; do not start a new send after its deadline.
+                        if (System.nanoTime() - deadlineNanos >= 0) {
+                            throw new java.util.concurrent.CompletionException(
+                                    new java.util.concurrent.TimeoutException("Publication deadline expired before send"));
+                        }
+                        return producer.send(new MessageEvent(request.content()));
+                    }, publicationExecutor)
+                    .thenCompose(Function.identity());
+        } catch (RejectedExecutionException exception) {
+            return failedFuture(new PublicationRejectedException(exception));
+        }
 
         return sendFuture.orTimeout(publicationTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .thenApply(result -> {
@@ -82,6 +96,12 @@ public class MessagePublicationService {
     public static class PublicationFailedException extends RuntimeException {
         public PublicationFailedException(Throwable cause) {
             super("Kafka publication failed", cause);
+        }
+    }
+
+    public static class PublicationRejectedException extends RuntimeException {
+        public PublicationRejectedException(Throwable cause) {
+            super("Kafka publication executor rejected the task", cause);
         }
     }
 }

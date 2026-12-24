@@ -41,6 +41,10 @@ public class MessageController {
             return ResponseEntity.status(504)
                     .body(ApiError.of(504, "Kafka publication confirmation timed out", "UNKNOWN"));
         }
+        if (error instanceof MessagePublicationService.PublicationRejectedException) {
+            return ResponseEntity.status(503)
+                    .body(ApiError.of(503, "Kafka publication was not started", "NOT_ATTEMPTED"));
+        }
         if (error instanceof MessagePublicationService.PublicationFailedException) {
             return ResponseEntity.status(503)
                     .body(ApiError.of(503, "Kafka publication failed", "NOT_CONFIRMED"));
