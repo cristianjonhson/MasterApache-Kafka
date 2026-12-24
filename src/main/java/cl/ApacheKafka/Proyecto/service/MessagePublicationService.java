@@ -2,11 +2,15 @@ package cl.ApacheKafka.Proyecto.service;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
+import org.apache.kafka.common.errors.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
 
@@ -20,21 +24,21 @@ public class MessagePublicationService {
 
     private final MessageKafkaProducer producer;
     private final Duration publicationTimeout;
+    private final Executor publicationExecutor;
 
     public MessagePublicationService(
             MessageKafkaProducer producer,
-            @Value("${app.kafka.publication-timeout:10s}") Duration publicationTimeout) {
+            @Value("${app.kafka.publication-timeout:10s}") Duration publicationTimeout,
+            @Qualifier("kafkaPublicationExecutor") Executor publicationExecutor) {
         this.producer = producer;
         this.publicationTimeout = publicationTimeout;
+        this.publicationExecutor = publicationExecutor;
     }
 
     public CompletableFuture<PublicationResult> publish(PublishMessageRequest request) {
-        CompletableFuture<SendResult<String, MessageEvent>> sendFuture;
-        try {
-            sendFuture = producer.send(new MessageEvent(request.content()));
-        } catch (RuntimeException exception) {
-            return failedFuture(new PublicationFailedException(exception));
-        }
+        CompletableFuture<SendResult<String, MessageEvent>> sendFuture = CompletableFuture
+                .supplyAsync(() -> producer.send(new MessageEvent(request.content())), publicationExecutor)
+                .thenCompose(Function.identity());
 
         return sendFuture.orTimeout(publicationTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .thenApply(result -> {
@@ -45,9 +49,12 @@ public class MessagePublicationService {
                 })
                 .exceptionallyCompose(error -> {
                     Throwable cause = unwrap(error);
-                    if (cause instanceof java.util.concurrent.TimeoutException) {
+                    if (cause instanceof java.util.concurrent.TimeoutException || cause instanceof TimeoutException) {
                         LOGGER.warn("Kafka publication confirmation timed out after {}", publicationTimeout);
-                        return failedFuture(cause);
+                        java.util.concurrent.TimeoutException timeout = new java.util.concurrent.TimeoutException(
+                                "Kafka publication confirmation timed out");
+                        timeout.initCause(cause);
+                        return failedFuture(timeout);
                     }
                     LOGGER.warn("Kafka publication failed: {}", cause.getClass().getSimpleName());
                     return failedFuture(new PublicationFailedException(cause));

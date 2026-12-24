@@ -8,7 +8,12 @@ import static org.mockito.Mockito.when;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
+import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
 import org.springframework.kafka.support.SendResult;
@@ -26,7 +31,8 @@ class MessagePublicationServiceTest {
         when(producer.send(new MessageEvent("hello")))
                 .thenReturn(CompletableFuture.completedFuture(sendResult));
 
-        MessagePublicationService service = new MessagePublicationService(producer, Duration.ofSeconds(10));
+        MessagePublicationService service = new MessagePublicationService(
+                producer, Duration.ofSeconds(10), Runnable::run);
 
         MessagePublicationService.PublicationResult result = service
                 .publish(new PublishMessageRequest("hello"))
@@ -44,7 +50,8 @@ class MessagePublicationServiceTest {
         failed.completeExceptionally(new IllegalStateException("broker unavailable"));
         when(producer.send(new MessageEvent("hello"))).thenReturn(failed);
 
-        MessagePublicationService service = new MessagePublicationService(producer, Duration.ofSeconds(10));
+        MessagePublicationService service = new MessagePublicationService(
+                producer, Duration.ofSeconds(10), Runnable::run);
 
         assertThatThrownBy(() -> service.publish(new PublishMessageRequest("hello")).get())
                 .isInstanceOf(ExecutionException.class)
@@ -56,7 +63,8 @@ class MessagePublicationServiceTest {
         MessageKafkaProducer producer = mock(MessageKafkaProducer.class);
         when(producer.send(new MessageEvent("hello"))).thenThrow(new IllegalStateException("broker unavailable"));
 
-        MessagePublicationService service = new MessagePublicationService(producer, Duration.ofSeconds(10));
+        MessagePublicationService service = new MessagePublicationService(
+                producer, Duration.ofSeconds(10), Runnable::run);
 
         assertThatThrownBy(() -> service.publish(new PublishMessageRequest("hello")).join())
                 .hasCauseInstanceOf(MessagePublicationService.PublicationFailedException.class);
@@ -67,7 +75,48 @@ class MessagePublicationServiceTest {
         MessageKafkaProducer producer = mock(MessageKafkaProducer.class);
         when(producer.send(new MessageEvent("hello"))).thenReturn(new CompletableFuture<>());
 
-        MessagePublicationService service = new MessagePublicationService(producer, Duration.ofMillis(20));
+        MessagePublicationService service = new MessagePublicationService(
+                producer, Duration.ofMillis(20), Runnable::run);
+
+        assertThatThrownBy(() -> service.publish(new PublishMessageRequest("hello")).join())
+                .hasCauseInstanceOf(java.util.concurrent.TimeoutException.class);
+    }
+
+    @Test
+    void timeoutCoversTheInitialProducerCall() throws Exception {
+        MessageKafkaProducer producer = mock(MessageKafkaProducer.class);
+        CountDownLatch producerEntered = new CountDownLatch(1);
+        CountDownLatch releaseProducer = new CountDownLatch(1);
+        when(producer.send(new MessageEvent("hello"))).thenAnswer(invocation -> {
+            producerEntered.countDown();
+            releaseProducer.await(1, TimeUnit.SECONDS);
+            return CompletableFuture.completedFuture(sendResult("test-topic", 0, 1));
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try {
+            MessagePublicationService service = new MessagePublicationService(
+                    producer, Duration.ofMillis(50), executor);
+            CompletableFuture<MessagePublicationService.PublicationResult> result =
+                    service.publish(new PublishMessageRequest("hello"));
+
+            assertThat(producerEntered.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(result::join)
+                    .hasCauseInstanceOf(java.util.concurrent.TimeoutException.class);
+        } finally {
+            releaseProducer.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void treatsKafkaTimeoutAsUnknownPublicationOutcome() {
+        MessageKafkaProducer producer = mock(MessageKafkaProducer.class);
+        when(producer.send(new MessageEvent("hello")))
+                .thenThrow(new TimeoutException("metadata timeout"));
+
+        MessagePublicationService service = new MessagePublicationService(
+                producer, Duration.ofSeconds(10), Runnable::run);
 
         assertThatThrownBy(() -> service.publish(new PublishMessageRequest("hello")).join())
                 .hasCauseInstanceOf(java.util.concurrent.TimeoutException.class);
