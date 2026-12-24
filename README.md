@@ -61,6 +61,8 @@ La configuracion principal esta en `src/main/resources/application.properties`:
 
 ```properties
 spring.kafka.bootstrap-servers=localhost:9092
+spring.kafka.consumer.enable-auto-commit=false
+spring.kafka.listener.ack-mode=record
 app.kafka.topic-name=test-topic
 app.kafka.consumer-group=message-consumer-group
 ```
@@ -104,7 +106,7 @@ mvn spring-boot:run
 
 ## Pruebas
 
-Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON y errores basicos. Las pruebas de persistencia usan H2. La prueba `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka y valida el flujo completo producer -> Kafka -> consumer -> service -> H2.
+Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON y errores basicos. Las pruebas de persistencia usan H2. `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka y valida el flujo completo producer -> Kafka -> consumer -> service -> H2. `KafkaMessageFailureOffsetIntegrationTest` fuerza un fallo de persistencia, detiene el listener de forma coordinada y consulta el offset confirmado del consumer group.
 
 Ejecutar la suite:
 
@@ -113,7 +115,7 @@ Ejecutar la suite:
 ./mvnw clean verify
 ```
 
-Las pruebas de integracion no requieren un broker Docker externo.
+Las pruebas de integracion no requieren un broker Docker externo. La suite debe ejecutarse con Java 17; si el entorno tiene otro Java activo, configure `JAVA_HOME` para esa ejecucion sin convertir una ruta local en requisito del proyecto.
 
 ## Decisiones de estabilizacion
 
@@ -123,7 +125,7 @@ Las pruebas de integracion no requieren un broker Docker externo.
 - Se usa `StringSerializer` para la clave y `JsonSerializer` para el valor.
 - Se centralizaron topic y consumer group en propiedades.
 - Se elimino el bean manual redundante del consumer.
-- Los errores de persistencia se propagan al listener y un error handler explicito evita confirmar silenciosamente el procesamiento.
+- El consumer desactiva auto-commit y usa `ack-mode=record`; si falla la persistencia, el error handler propaga la excepcion y la prueba de offset verifica que el commit observado no avance mas alla del mensaje fallido en el escenario probado.
 - Se reemplazo la prueba inexistente del endpoint `/home` por pruebas de comportamiento real.
 - Se eliminaron dependencias Maven duplicadas o no utilizadas en esta fase.
 
@@ -134,6 +136,7 @@ Las pruebas de integracion no requieren un broker Docker externo.
 - H2 se utiliza como persistencia local de demostracion.
 - Docker Compose conserva el stack historico basado en ZooKeeper.
 - No hay seguridad Kafka, observabilidad avanzada ni CI/CD en esta fase.
+- La prueba de offset demuestra el comportamiento del escenario controlado; no implica exactamente una vez ni ausencia de duplicados. La idempotencia sigue fuera del alcance.
 
 ## Estado de la estabilizacion
 
