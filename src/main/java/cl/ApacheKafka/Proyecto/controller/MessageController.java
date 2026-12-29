@@ -32,7 +32,7 @@ public class MessageController {
         return publicationService.publish(request)
                 .<ResponseEntity<?>>thenApply(result -> ResponseEntity.accepted().body(
                         new PublishMessageResponse(
-                                "ACCEPTED", "ACKNOWLEDGED", result.topic(), result.partition(), result.offset())))
+                                "ACCEPTED", "ACKNOWLEDGED", result.eventId(), result.topic(), result.partition(), result.offset())))
                 .exceptionally(error -> (ResponseEntity<?>) toErrorResponse(unwrap(error)));
     }
 

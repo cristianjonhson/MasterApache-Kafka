@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,8 +36,9 @@ class MessageControllerTest {
 
     @Test
     void returnsAcceptedAfterKafkaAcknowledgement() throws Exception {
+        UUID eventId = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
         when(publicationService.publish(any())).thenReturn(CompletableFuture.completedFuture(
-                new MessagePublicationService.PublicationResult("test-topic", 0, 12)));
+                new MessagePublicationService.PublicationResult(eventId, "test-topic", 0, 12)));
 
         MvcResult result = mockMvc.perform(post("/api/messages")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -48,6 +50,7 @@ class MessageControllerTest {
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.status").value("ACCEPTED"))
                 .andExpect(jsonPath("$.publicationStatus").value("ACKNOWLEDGED"))
+                .andExpect(jsonPath("$.eventId").value(eventId.toString()))
                 .andExpect(jsonPath("$.topic").value("test-topic"))
                 .andExpect(jsonPath("$.partition").value(0))
                 .andExpect(jsonPath("$.offset").value(12));
@@ -58,6 +61,15 @@ class MessageControllerTest {
         mockMvc.perform(post("/api/messages")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"content\":"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.publicationStatus").value("NOT_ATTEMPTED"));
+    }
+
+    @Test
+    void returnsBadRequestForInvalidEventId() throws Exception {
+        mockMvc.perform(post("/api/messages")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"eventId\":\"not-a-uuid\",\"content\":\"hello\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.publicationStatus").value("NOT_ATTEMPTED"));
     }

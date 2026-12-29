@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.time.Duration;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -44,15 +45,17 @@ class MessageControllerIntegrationTest {
 
     @Test
     void acknowledgesKafkaBeforeWaitingForSubsequentPersistence() throws Exception {
+        UUID eventId = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
         MvcResult result = mockMvc.perform(post("/api/messages")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"content\":\"http-integration-message\"}"))
+                        .content("{\"eventId\":\"" + eventId + "\",\"content\":\"http-integration-message\"}"))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
         mockMvc.perform(asyncDispatch(result))
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.publicationStatus").value("ACKNOWLEDGED"))
+                .andExpect(jsonPath("$.eventId").value(eventId.toString()))
                 .andExpect(jsonPath("$.topic").value("http-integration-topic"))
                 .andExpect(jsonPath("$.partition").isNumber())
                 .andExpect(jsonPath("$.offset").isNumber());
@@ -60,5 +63,6 @@ class MessageControllerIntegrationTest {
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(repository.findAll())
                 .extracting(MessageEntity::getContent)
                 .contains("http-integration-message"));
+        assertThat(repository.findAll()).extracting(MessageEntity::getEventId).contains(eventId);
     }
 }
