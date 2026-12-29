@@ -25,8 +25,8 @@ class MasterApacheKafkaApplicationTests {
     }
 
     @Test
-    void registersOneKafkaTemplateAndOneConsumer() {
-        assertThat(applicationContext.getBeansOfType(KafkaTemplate.class)).hasSize(1);
+    void registersTypedAndRawDltKafkaTemplatesAndOneConsumer() {
+        assertThat(applicationContext.getBeansOfType(KafkaTemplate.class)).hasSize(2);
         assertThat(applicationContext.getBeansOfType(MessageKafkaConsumer.class)).hasSize(1);
     }
 }

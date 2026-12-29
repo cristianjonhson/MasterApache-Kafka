@@ -21,13 +21,14 @@ class DeadLetterPublishingRecovererTest {
 
     @Test
     void propagatesDltSendFailureInsteadOfReportingRecovery() {
-        KafkaTemplate<String, MessageEvent> template = mock(KafkaTemplate.class);
+         KafkaTemplate<Object, Object> template = mock(KafkaTemplate.class);
         CompletableFuture failed = new CompletableFuture();
         failed.completeExceptionally(new IllegalStateException("broker unavailable"));
         when(template.send(any(ProducerRecord.class))).thenReturn(failed);
 
         DeadLetterPublishingRecoverer recoverer = new KafkaConfig()
-                .deadLetterPublishingRecoverer(template, "test-topic.DLT", Duration.ofSeconds(1));
+                .deadLetterPublishingRecoverer(template, "test-topic.DLT", "test-topic.DESERIALIZATION.DLT",
+                        Duration.ofSeconds(1));
 
         assertThatThrownBy(() -> recoverer.accept(
                 new ConsumerRecord<>("test-topic", 0, 12L,
@@ -38,11 +39,12 @@ class DeadLetterPublishingRecovererTest {
 
     @Test
     void propagatesDltSendTimeoutInsteadOfReportingRecovery() {
-        KafkaTemplate<String, MessageEvent> template = mock(KafkaTemplate.class);
+         KafkaTemplate<Object, Object> template = mock(KafkaTemplate.class);
         when(template.send(any(ProducerRecord.class))).thenReturn(new CompletableFuture<>());
 
         DeadLetterPublishingRecoverer recoverer = new KafkaConfig()
-                .deadLetterPublishingRecoverer(template, "test-topic.DLT", Duration.ofMillis(20));
+                .deadLetterPublishingRecoverer(template, "test-topic.DLT", "test-topic.DESERIALIZATION.DLT",
+                        Duration.ofMillis(20));
 
         assertThatThrownBy(() -> recoverer.accept(
                 new ConsumerRecord<>("test-topic", 0, 12L,

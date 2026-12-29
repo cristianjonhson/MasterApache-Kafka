@@ -2,15 +2,22 @@ package cl.ApacheKafka.Proyecto.config;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
+import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ConsumerRecordRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.serializer.DelegatingByTypeSerializer;
 import org.springframework.kafka.support.serializer.JsonSerializer;
+import org.springframework.kafka.support.serializer.SerializationUtils;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.common.serialization.Serializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.util.backoff.ExponentialBackOff;
@@ -58,19 +65,59 @@ public class KafkaConfig {
     }
 
     @Bean
+    public ProducerFactory<Object, Object> deserializationDltProducerFactory(KafkaProperties kafkaProperties) {
+        Map<String, Object> configs = new HashMap<>();
+        configs.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaProperties.getBootstrapServers());
+        configs.putAll(kafkaProperties.getProperties());
+        configs.putAll(kafkaProperties.getProducer().getProperties());
+        configs.put(ProducerConfig.ACKS_CONFIG,
+                kafkaProperties.getProducer().getAcks() == null
+                        ? "all"
+                        : kafkaProperties.getProducer().getAcks());
+
+        Map<Class<?>, Serializer<?>> keySerializers = new HashMap<>();
+        keySerializers.put(String.class, new StringSerializer());
+        keySerializers.put(byte[].class, new ByteArraySerializer());
+        Map<Class<?>, Serializer<?>> valueSerializers = new HashMap<>();
+        valueSerializers.put(MessageEvent.class, new JsonSerializer<>());
+        valueSerializers.put(byte[].class, new ByteArraySerializer());
+
+        return new DefaultKafkaProducerFactory<>(configs,
+                new DelegatingByTypeSerializer(keySerializers),
+                new DelegatingByTypeSerializer(valueSerializers));
+    }
+
+    @Bean
+    public KafkaTemplate<Object, Object> deserializationDltKafkaTemplate(
+            ProducerFactory<Object, Object> deserializationDltProducerFactory) {
+        return new KafkaTemplate<>(deserializationDltProducerFactory);
+    }
+
+    @Bean
     public DeadLetterPublishingRecoverer deadLetterPublishingRecoverer(
-            KafkaTemplate<String, MessageEvent> kafkaTemplate,
+            @Qualifier("deserializationDltKafkaTemplate") KafkaOperations<Object, Object> dltKafkaTemplate,
             @org.springframework.beans.factory.annotation.Value("${app.kafka.dlt-topic}") String dltTopic,
+            @org.springframework.beans.factory.annotation.Value("${app.kafka.deserialization-dlt-topic}") String deserializationDltTopic,
             @org.springframework.beans.factory.annotation.Value("${app.kafka.dlt-publication-timeout}") Duration dltTimeout) {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
-                kafkaTemplate,
-                (record, exception) -> new org.apache.kafka.common.TopicPartition(dltTopic, record.partition()));
+                dltKafkaTemplate,
+                (record, exception) -> new TopicPartition(
+                        isValueDeserializationFailure(record) ? deserializationDltTopic : dltTopic,
+                        record.partition()));
         recoverer.setFailIfSendResultIsError(true);
         recoverer.setWaitForSendResultTimeout(dltTimeout);
         recoverer.setAppendOriginalHeaders(true);
-        recoverer.setRetainExceptionHeader(true);
+        recoverer.setRetainExceptionHeader(false);
+        recoverer.excludeHeader(DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd.EX_STACKTRACE);
+        recoverer.excludeHeader(DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd.EX_MSG);
+        recoverer.excludeHeader(DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd.EX_CAUSE);
         recoverer.setLogRecoveryRecord(false);
         return recoverer;
+    }
+
+    private static boolean isValueDeserializationFailure(
+            org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record) {
+        return record.headers().lastHeader(SerializationUtils.VALUE_DESERIALIZER_EXCEPTION_HEADER) != null;
     }
 
     @Bean
