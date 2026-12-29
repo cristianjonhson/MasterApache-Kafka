@@ -12,9 +12,9 @@ El archivo original no fue borrado ni movido. Se creo una copia posterior fuera 
 
 ## Fallo de publicacion al DLT
 
-`KafkaMessageFailureOffsetIntegrationTest` reemplaza el `DeadLetterPublishingRecoverer` por un mock que falla al publicar. La prueba espera la detencion del contenedor y consulta el offset confirmado del mismo `TopicPartition` y consumer group. Verifica que el offset no avance mas alla del registro fallido.
+`KafkaMessageFailureOffsetIntegrationTest` reemplaza el `DeadLetterPublishingRecoverer` por un mock que registra su invocacion y falla al publicar. La prueba espera la detencion automatica del contenedor y consulta el offset confirmado del mismo `TopicPartition` y consumer group. Verifica que el offset no avance mas alla del registro fallido.
 
-La implementacion captura el fallo del recoverer, intenta detener el contenedor y vuelve a propagar la excepcion. Esto evita confirmar el offset original y evita un loop caliente, pero deja el listener detenido para intervencion o reinicio controlado.
+La implementacion solicita la detencion desde `RetryListener.recoveryFailed`, usando el contenedor asociado al handler durante la recuperacion. Esto evita confirmar el offset original y evita un loop caliente, pero deja el listener detenido para intervencion o reinicio controlado. El recoverer usado por esta prueba es simulado; la publicacion real con error y timeout se cubre en pruebas unitarias separadas.
 
 ## Verificacion
 
@@ -25,6 +25,8 @@ JAVA_HOME=$(/usr/libexec/java_home -v 17) ./mvnw clean verify
 ```
 
 Los tests `@SpringBootTest` relevantes usan `jdbc:h2:mem`; los tests Kafka usan Embedded Kafka. Esta revision no requiere ni debe iniciar la aplicacion apuntando a `~/test`.
+
+El DLT debe tener al menos tantas particiones como el topic de origen porque el recoverer conserva la particion original al enrutar el registro. Docker Compose crea ambos topics con una particion en el escenario local; un despliegue con mas particiones debe provisionar el DLT de forma compatible.
 
 ## Decision de arquitectura
 
