@@ -3,6 +3,7 @@ package cl.ApacheKafka.Proyecto.kafka;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -40,6 +41,19 @@ class KafkaMessageFlowIntegrationTest {
             assertThat(repository.findAll())
                     .extracting(MessageEntity::getContent)
                     .contains("integration-message");
+        });
+    }
+
+    @Test
+    void redeliveryOfIdentifiedEventPersistsOneRow() {
+        UUID eventId = UUID.randomUUID();
+        producer.send(new MessageEvent(eventId, "identified-redelivery")).join();
+        producer.send(new MessageEvent(eventId, "identified-redelivery")).join();
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(repository.findAll())
+                    .filteredOn(message -> eventId.equals(message.getEventId()))
+                    .hasSize(1);
         });
     }
 }

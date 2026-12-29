@@ -31,7 +31,8 @@ import cl.ApacheKafka.Proyecto.kafka.MessageKafkaProducer;
 @SpringBootTest(properties = {
         "app.kafka.publication-timeout=100ms",
         "spring.mvc.async.request-timeout=1s",
-        "spring.kafka.listener.auto-startup=false"
+        "spring.kafka.listener.auto-startup=false",
+        "spring.datasource.url=jdbc:h2:mem:http-timeout;DB_CLOSE_DELAY=-1"
 })
 @AutoConfigureMockMvc
 @DirtiesContext

@@ -6,13 +6,16 @@ import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.kafka.listener.ConsumerRecordRecoverer;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.support.serializer.JsonSerializer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-import org.springframework.util.backoff.FixedBackOff;
+import org.springframework.util.backoff.ExponentialBackOff;
 import cl.ApacheKafka.Proyecto.kafka.MessageEvent;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -55,9 +58,127 @@ public class KafkaConfig {
     }
 
     @Bean
-    public DefaultErrorHandler kafkaErrorHandler() {
-        return new DefaultErrorHandler((record, exception) -> {
-            throw new IllegalStateException("Kafka message could not be persisted", exception);
-        }, new FixedBackOff(1000L, 0L));
+    public DeadLetterPublishingRecoverer deadLetterPublishingRecoverer(
+            KafkaTemplate<String, MessageEvent> kafkaTemplate,
+            @org.springframework.beans.factory.annotation.Value("${app.kafka.dlt-topic}") String dltTopic,
+            @org.springframework.beans.factory.annotation.Value("${app.kafka.dlt-publication-timeout}") Duration dltTimeout) {
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+                kafkaTemplate,
+                (record, exception) -> new org.apache.kafka.common.TopicPartition(dltTopic, record.partition()));
+        recoverer.setFailIfSendResultIsError(true);
+        recoverer.setWaitForSendResultTimeout(dltTimeout);
+        recoverer.setAppendOriginalHeaders(true);
+        recoverer.setRetainExceptionHeader(true);
+        recoverer.setLogRecoveryRecord(false);
+        return recoverer;
+    }
+
+    @Bean
+    public DefaultErrorHandler kafkaErrorHandler(
+            DeadLetterPublishingRecoverer deadLetterPublishingRecoverer,
+            @org.springframework.beans.factory.annotation.Value("${app.kafka.retry.initial-interval}") Duration initialInterval,
+            @org.springframework.beans.factory.annotation.Value("${app.kafka.retry.max-retries}") int maxRetries) {
+        ExponentialBackOff backOff = new ExponentialBackOff(initialInterval.toMillis(), 2.0);
+        backOff.setMaxInterval(initialInterval.toMillis() * 2);
+        backOff.setMaxAttempts(maxRetries);
+
+        StoppingAfterRecoveryFailureErrorHandler errorHandler = new StoppingAfterRecoveryFailureErrorHandler(
+                deadLetterPublishingRecoverer, backOff);
+        errorHandler.addNotRetryableExceptions(
+                cl.ApacheKafka.Proyecto.service.MessageService.EventIdConflictException.class,
+                org.springframework.dao.DataIntegrityViolationException.class);
+        errorHandler.setSeekAfterError(false);
+        errorHandler.setBackOffFunction((record, exception) -> isTransientPersistenceFailure(exception)
+                ? transientBackOff(initialInterval, maxRetries)
+                : new org.springframework.util.backoff.FixedBackOff(0L, 0L));
+        errorHandler.setRetryListeners(new RetryLoggingListener());
+        return errorHandler;
+    }
+
+    private static boolean isTransientPersistenceFailure(Throwable exception) {
+        Throwable current = exception;
+        while (current != null) {
+            if (current instanceof org.springframework.dao.TransientDataAccessException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static ExponentialBackOff transientBackOff(Duration initialInterval, int maxRetries) {
+        ExponentialBackOff backOff = new ExponentialBackOff(initialInterval.toMillis(), 2.0);
+        backOff.setMaxInterval(initialInterval.toMillis() * 2);
+        backOff.setMaxAttempts(maxRetries);
+        return backOff;
+    }
+
+    private static final class RetryLoggingListener implements org.springframework.kafka.listener.RetryListener {
+        private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(RetryLoggingListener.class);
+
+        @Override
+        public void failedDelivery(org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record,
+                Exception exception, int deliveryAttempt) {
+            LOGGER.warn("Kafka delivery failed topic={} partition={} offset={} attempt={} eventId={}",
+                    record.topic(), record.partition(), record.offset(), deliveryAttempt,
+                    record.value() instanceof MessageEvent event ? event.eventId() : null);
+        }
+
+        @Override
+        public void recovered(org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record, Exception exception) {
+            LOGGER.warn("Kafka record recovered in DLT topic={} partition={} offset={} eventId={}",
+                    record.topic(), record.partition(), record.offset(),
+                    record.value() instanceof MessageEvent event ? event.eventId() : null);
+        }
+
+        @Override
+        public void recoveryFailed(org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record,
+                Exception exception, Exception recoveryException) {
+            LOGGER.error("Kafka DLT recovery failed topic={} partition={} offset={} eventId={}",
+                    record.topic(), record.partition(), record.offset(),
+                    record.value() instanceof MessageEvent event ? event.eventId() : null,
+                    recoveryException);
+        }
+    }
+
+    private static final class StoppingAfterRecoveryFailureErrorHandler extends DefaultErrorHandler {
+        private StoppingAfterRecoveryFailureErrorHandler(ConsumerRecordRecoverer recoverer,
+                org.springframework.util.backoff.BackOff backOff) {
+            super(recoverer, backOff);
+        }
+
+        @Override
+        public boolean handleOne(Exception exception, org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record,
+                org.apache.kafka.clients.consumer.Consumer<?, ?> consumer,
+                org.springframework.kafka.listener.MessageListenerContainer container) {
+            try {
+                return super.handleOne(exception, record, consumer, container);
+            } catch (RuntimeException recoveryFailure) {
+                stopContainer(container);
+                throw recoveryFailure;
+            }
+        }
+
+        @Override
+        public void handleRemaining(Exception exception,
+                java.util.List<org.apache.kafka.clients.consumer.ConsumerRecord<?, ?>> records,
+                org.apache.kafka.clients.consumer.Consumer<?, ?> consumer,
+                org.springframework.kafka.listener.MessageListenerContainer container) {
+            try {
+                super.handleRemaining(exception, records, consumer, container);
+            } catch (RuntimeException recoveryFailure) {
+                stopContainer(container);
+                throw recoveryFailure;
+            }
+        }
+
+        private void stopContainer(org.springframework.kafka.listener.MessageListenerContainer container) {
+            try {
+                container.stop();
+            } catch (RuntimeException stopFailure) {
+                org.slf4j.LoggerFactory.getLogger(getClass()).error("Could not stop Kafka listener after DLT failure",
+                        stopFailure);
+            }
+        }
     }
 }

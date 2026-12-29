@@ -27,6 +27,7 @@ import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.test.context.EmbeddedKafka;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.test.annotation.DirtiesContext;
 
 import cl.ApacheKafka.Proyecto.service.MessageService;
@@ -58,6 +59,9 @@ class KafkaMessageFailureOffsetIntegrationTest {
     @MockBean
     private MessageService messageService;
 
+    @MockBean
+    private DeadLetterPublishingRecoverer deadLetterPublishingRecoverer;
+
     @Test
     void doesNotCommitOffsetWhenPersistenceFails() throws Exception {
         CountDownLatch persistenceFailure = new CountDownLatch(1);
@@ -65,6 +69,9 @@ class KafkaMessageFailureOffsetIntegrationTest {
             persistenceFailure.countDown();
             throw new IllegalStateException("controlled persistence failure");
         }).when(messageService).saveMessage(any(MessageEvent.class));
+        org.mockito.Mockito.doThrow(new IllegalStateException("DLT unavailable"))
+                .when(deadLetterPublishingRecoverer)
+                .accept(any(), any(), any());
 
         SendResult<String, MessageEvent> result = producer.send(new MessageEvent("failure-message")).join();
         long failedOffset = result.getRecordMetadata().offset();
@@ -81,7 +88,7 @@ class KafkaMessageFailureOffsetIntegrationTest {
         CountDownLatch stopped = new CountDownLatch(1);
         container.stop(stopped::countDown);
         assertThat(stopped.await(10, TimeUnit.SECONDS))
-                .as("the listener container must stop before inspecting the committed offset")
+                .as("the listener container must stop after DLT recovery fails")
                 .isTrue();
 
         OffsetAndMetadata committedOffset = committedOffset(topicPartition);
