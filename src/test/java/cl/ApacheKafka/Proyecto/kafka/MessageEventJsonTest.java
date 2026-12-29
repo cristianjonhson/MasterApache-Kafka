@@ -2,6 +2,8 @@ package cl.ApacheKafka.Proyecto.kafka;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.UUID;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
@@ -18,5 +20,18 @@ class MessageEventJsonTest {
 
         assertThat(json).isEqualTo("{\"content\":\"hello\"}");
         assertThat(restored).isEqualTo(original);
+    }
+
+    @Test
+    void serializesEventIdAndReadsLegacyJsonWithoutEventId() throws Exception {
+        UUID eventId = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
+        MessageEvent current = new MessageEvent(eventId, "hello");
+
+        String json = objectMapper.writeValueAsString(current);
+        MessageEvent legacy = objectMapper.readValue("{\"content\":\"hello\"}", MessageEvent.class);
+
+        assertThat(json).isEqualTo("{\"eventId\":\"123e4567-e89b-12d3-a456-426614174000\",\"content\":\"hello\"}");
+        assertThat(legacy.eventId()).isNull();
+        assertThat(legacy.content()).isEqualTo("hello");
     }
 }

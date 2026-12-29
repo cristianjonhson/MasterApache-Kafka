@@ -6,6 +6,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.UUID;
 
 import org.apache.kafka.common.errors.TimeoutException;
 import org.slf4j.Logger;
@@ -37,6 +38,7 @@ public class MessagePublicationService {
     }
 
     public CompletableFuture<PublicationResult> publish(PublishMessageRequest request) {
+        UUID eventId = request.eventId() == null ? UUID.randomUUID() : request.eventId();
         long deadlineNanos = System.nanoTime() + publicationTimeout.toNanos();
         CompletableFuture<SendResult<String, MessageEvent>> sendFuture;
         try {
@@ -47,7 +49,7 @@ public class MessagePublicationService {
                             throw new java.util.concurrent.CompletionException(
                                     new java.util.concurrent.TimeoutException("Publication deadline expired before send"));
                         }
-                        return producer.send(new MessageEvent(request.content()));
+                        return producer.send(new MessageEvent(eventId, request.content()));
                     }, publicationExecutor)
                     .thenCompose(Function.identity());
         } catch (RejectedExecutionException exception) {
@@ -59,7 +61,7 @@ public class MessagePublicationService {
                     var metadata = result.getRecordMetadata();
                     LOGGER.info("Kafka publication acknowledged topic={} partition={} offset={}",
                             metadata.topic(), metadata.partition(), metadata.offset());
-                    return new PublicationResult(metadata.topic(), metadata.partition(), metadata.offset());
+                    return new PublicationResult(eventId, metadata.topic(), metadata.partition(), metadata.offset());
                 })
                 .exceptionallyCompose(error -> {
                     Throwable cause = unwrap(error);
@@ -90,7 +92,10 @@ public class MessagePublicationService {
         return future;
     }
 
-    public record PublicationResult(String topic, int partition, long offset) {
+    public record PublicationResult(UUID eventId, String topic, int partition, long offset) {
+        public PublicationResult(String topic, int partition, long offset) {
+            this(null, topic, partition, offset);
+        }
     }
 
     public static class PublicationFailedException extends RuntimeException {

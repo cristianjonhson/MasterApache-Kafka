@@ -143,7 +143,13 @@ Content-Type: application/json
 {"content":"hello from REST"}
 ```
 
-El campo `content` es obligatorio, no puede estar vacio ni contener solo espacios y admite hasta 4000 caracteres. El DTO HTTP es independiente de `MessageEvent` y `MessageEntity`.
+Tambien puede incluir un identificador UUID estable:
+
+```json
+{"eventId":"123e4567-e89b-12d3-a456-426614174000","content":"hello from REST"}
+```
+
+El campo `content` es obligatorio, no puede estar vacio ni contener solo espacios y admite hasta 4000 caracteres. `eventId` es opcional en HTTP, pero si se envia debe ser un UUID valido. Si falta, la API genera un UUID para ese intento y lo devuelve solamente en una respuesta exitosa. El DTO HTTP es independiente de `MessageEvent` y `MessageEntity`.
 
 Cuando Kafka confirma la publicacion con `acks=all`, la API responde `202 Accepted`:
 
@@ -151,6 +157,7 @@ Cuando Kafka confirma la publicacion con `acks=all`, la API responde `202 Accept
 {
   "status":"ACCEPTED",
   "publicationStatus":"ACKNOWLEDGED",
+  "eventId":"123e4567-e89b-12d3-a456-426614174000",
   "topic":"test-topic",
   "partition":0,
   "offset":12
@@ -165,7 +172,11 @@ La llamada inicial al producer se ejecuta en un executor acotado para que una es
 
 Las pruebas HTTP de timeout y saturacion usan `MockMvc`: miden desde antes de iniciar la solicitud hasta el dispatch de la respuesta y verifican el status HTTP, pero no abren un servidor ni prueban el timeout externo de Spring MVC en un socket real. Ese timeout externo queda no verificado en esta fase.
 
-La API no implementa idempotencia. Un cliente que reintente despues de un timeout puede producir duplicados. No existe URL ni identificador de seguimiento para consultar el procesamiento posterior.
+La API no implementa idempotencia HTTP completa ni ofrece URL de seguimiento. Un cliente que reintente despues de un timeout puede producir duplicados si no reutiliza el mismo `eventId`.
+
+La Fase 3.1 agrega deduplicacion de persistencia para eventos con `eventId`. Dos entregas Kafka del mismo UUID y contenido terminan en una sola fila H2. El mismo contenido con UUID distintos representa dos eventos y crea dos filas. El mismo UUID con contenido distinto es un conflicto y no sobrescribe la fila existente. Esto no es exactly-once ni una garantia completa de idempotencia HTTP: si la API genera el UUID y la respuesta se pierde, un reintento que no reutilice ese UUID puede crear otro evento.
+
+Los eventos JSON legacy que solo contienen `content` siguen siendo aceptados con `eventId=null`, pero no tienen garantia de deduplicacion. Los mensajes historicos en texto plano siguen fuera de compatibilidad automatica. La columna `event_id` es nullable y unica; H2 permite varias filas con valor nulo, por lo que las filas legacy existentes se conservan. La configuracion JPA usa `ddl-auto=update`: el cambio esperado es aditivo, agrega la columna nullable y su indice unico; no se debe ejecutar sobre una base persistente sin respaldo y verificacion del esquema.
 
 Los logs de publicacion registran topic, particion y offset, pero no el contenido del mensaje. El consumer tambien registra la persistencia sin incluir el payload.
 
@@ -184,8 +195,9 @@ Los logs de publicacion registran topic, particion y offset, pero no el contenid
 ## Limitaciones y trabajo pendiente
 
 - La API REST `POST /api/messages` confirma solamente la publicacion Kafka; no ofrece seguimiento del consumo ni de la persistencia.
-- No se implementan DLT, reintentos avanzados, idempotencia ni transacciones Kafka/JPA.
+- No se implementan DLT, reintentos avanzados ni transacciones Kafka/JPA. La deduplicacion de persistencia por `eventId` no equivale a idempotencia HTTP completa.
 - La confirmacion del producer usa `acks=all`, `max.block.ms=5000`, `delivery.timeout.ms=10000` y `request.timeout.ms=5000`. El timeout de la API es configurable mediante `app.kafka.publication-timeout` y comienza con 10 segundos.
+- `eventId` se conserva en HTTP, Kafka y H2. La deduplicacion usa una restriccion unica de base de datos y compara el contenido ante conflictos; no cubre reintentos HTTP que generen IDs diferentes.
 - H2 se utiliza como persistencia local de demostracion.
 - Docker Compose conserva el stack historico basado en ZooKeeper.
 - No hay seguridad Kafka, observabilidad avanzada ni CI/CD en esta fase.

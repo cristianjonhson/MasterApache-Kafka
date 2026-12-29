@@ -17,12 +17,12 @@ class MessageServiceTest {
     @Test
     void mapsEventToEntityAndPersistsIt() {
         IMessageRepository repository = Mockito.mock(IMessageRepository.class);
-        when(repository.save(any(MessageEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(repository.saveAndFlush(any(MessageEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
         MessageService service = new MessageService(repository);
 
         MessageEntity saved = service.saveMessage(new MessageEvent("hello"));
 
         assertThat(saved.getContent()).isEqualTo("hello");
-        verify(repository).save(any(MessageEntity.class));
+        verify(repository).saveAndFlush(any(MessageEntity.class));
     }
 }
