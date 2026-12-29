@@ -58,7 +58,7 @@ El evento minimo es:
 {"content":"hello"}
 ```
 
-El producer utiliza `JsonSerializer<MessageEvent>` y el consumer utiliza `JsonDeserializer<MessageEvent>`. Las claves Kafka son `String`. Los paquetes confiables del deserializador estan restringidos a `cl.ApacheKafka.Proyecto.kafka`.
+El producer utiliza `JsonSerializer<MessageEvent>` y el consumer utiliza `ErrorHandlingDeserializer` con `JsonDeserializer<MessageEvent>` como delegado. Las claves Kafka son `String`. Los paquetes confiables del deserializador estan restringidos a `cl.ApacheKafka.Proyecto.kafka`.
 
 Los mensajes historicos eran `String` y pertenecian a las clases eliminadas `KafkaProducer` y `KafkaConsumer`. No se reutilizan automaticamente porque no tienen el contrato tipado actual.
 
@@ -70,6 +70,11 @@ La configuracion principal esta en `src/main/resources/application.properties`:
 spring.kafka.bootstrap-servers=localhost:9092
 spring.kafka.consumer.enable-auto-commit=false
 spring.kafka.listener.ack-mode=record
+spring.kafka.consumer.key-deserializer=org.apache.kafka.common.serialization.StringDeserializer
+spring.kafka.consumer.value-deserializer=org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+spring.kafka.consumer.properties.spring.deserializer.value.delegate.class=org.springframework.kafka.support.serializer.JsonDeserializer
+spring.kafka.consumer.properties.spring.json.trusted.packages=cl.ApacheKafka.Proyecto.kafka
+spring.kafka.consumer.properties.spring.json.value.default.type=cl.ApacheKafka.Proyecto.kafka.MessageEvent
 spring.kafka.producer.acks=all
 spring.kafka.producer.properties.delivery.timeout.ms=10000
 spring.kafka.producer.properties.request.timeout.ms=5000
@@ -78,6 +83,7 @@ app.kafka.topic-name=test-topic
 app.kafka.consumer-group=message-consumer-group
 app.kafka.topic-partitions=1
 app.kafka.dlt-topic=test-topic.DLT
+app.kafka.deserialization-dlt-topic=test-topic.DESERIALIZATION.DLT
 app.kafka.retry.initial-interval=1s
 app.kafka.retry.max-retries=2
 app.kafka.dlt-publication-timeout=5s
@@ -85,7 +91,7 @@ app.kafka.publication-timeout=10s
 spring.mvc.async.request-timeout=11s
 ```
 
-El topic local y `test-topic.DLT` se crean mediante Docker Compose, ambos con una particion y replication factor 1. El DLT debe tener al menos tantas particiones como el topic de origen porque el recoverer conserva la particion original. La aplicacion no crea topics implicitamente; el entorno debe provisionar el topic original y su DLT antes de iniciar el consumer. El consumer usa el mismo group configurado en `app.kafka.consumer-group`.
+El topic local, `test-topic.DLT` y `test-topic.DESERIALIZATION.DLT` se crean mediante Docker Compose, todos con una particion y replication factor 1. Cada DLT debe tener al menos tantas particiones como el topic de origen porque el recoverer conserva la particion original. La aplicacion no crea topics implicitamente; el entorno debe provisionar el topic original y sus DLT antes de iniciar el consumer. El consumer usa el mismo group configurado en `app.kafka.consumer-group`.
 
 ### Reintentos y DLT
 
@@ -98,6 +104,18 @@ El DLT por defecto es `${app.kafka.topic-name}.DLT`. `DeadLetterPublishingRecove
 La recuperacion espera el resultado de `KafkaTemplate`, exige que el future no termine con error y usa `app.kafka.dlt-publication-timeout`. Invocar `send` sin esperar el future no se considera suficiente. Si el envio falla o vence el timeout, el recoverer informa el fallo y `RetryListener.recoveryFailed` solicita la detencion controlada del listener; el offset original no se confirma. Un timeout no demuestra que Kafka no haya recibido el mensaje; puede existir una copia en el DLT.
 
 Con `ack-mode=record`, el offset original solo avanza despues de una persistencia exitosa o despues de una publicacion DLT confirmada. Los registros siguientes de la misma particion quedan bloqueados mientras se ejecutan los reintentos. Si el proceso cae despues de publicar el DLT y antes de confirmar el offset original, el mensaje puede publicarse nuevamente en el DLT. No se garantiza exactly-once.
+
+### Deserializacion de valores y tombstones
+
+La Fase 3.3-A envuelve el `JsonDeserializer<MessageEvent>` con `ErrorHandlingDeserializer`. El delegado conserva los paquetes confiables restringidos a `cl.ApacheKafka.Proyecto.kafka` y el tipo por defecto `MessageEvent`; no se convierte un fallo en un `MessageEvent` artificial. Los headers de tipo del `JsonSerializer` del productor se interpretan solo dentro de esos paquetes confiables.
+
+Un JSON mal formado, un `UUID` incompatible, un valor con forma no compatible o un mensaje historico de texto plano se recupera en `test-topic.DESERIALIZATION.DLT`. El recoverer usa un template separado con `DelegatingByTypeSerializer`: `MessageEvent` continua usando `JsonSerializer` para el DLT normal y `byte[]` usa `ByteArraySerializer` para el DLT de deserializacion. Por ello, el payload invalido se conserva byte a byte, sin convertirlo en JSON ni en texto. Los consumidores de ese DLT deben usar `ByteArrayDeserializer`.
+
+El DLT de deserializacion conserva headers de topic, particion, offset y consumer group originales. Tambien conserva el tipo de la excepcion, pero omite stack traces, mensajes completos y headers serializados de excepcion para limitar tamano y exposicion de informacion interna. Los logs no imprimen el payload completo ni presuponen que exista `eventId`.
+
+Un tombstone verdadero tiene valor Kafka nulo y no tiene header de excepcion de deserializacion. Se registra solo su topic, particion y offset, no se invoca `MessageService`, no se borra ninguna fila H2 y se permite el avance del offset. La clave continua usando `StringDeserializer`; esta fase no garantiza preservar byte a byte claves arbitrarias.
+
+Si la publicacion al DLT falla o vence el timeout, el registro no se considera recuperado. El listener solicita detencion y el offset original no se confirma silenciosamente. Un timeout no demuestra que Kafka no haya recibido el mensaje; puede existir una copia en el DLT y producirse un duplicado si el proceso cae despues de publicar y antes del commit. No se garantiza exactly-once.
 
 ## Ejecucion local
 
@@ -136,9 +154,9 @@ mvn spring-boot:run
 
 ## Pruebas
 
-Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON, clasificacion y confirmacion de errores DLT. Las pruebas de persistencia usan H2. `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka, espera que el offset confirmado supere el offset de la segunda publicacion y valida que dos entregas del mismo evento identificado terminen en una sola fila H2. `KafkaRetryDltIntegrationTest` cuenta entregas reales, comprueba la recuperacion despues de dos fallos transitorios, publica conflictos permanentes en el DLT y verifica sus headers y offsets. `KafkaMessageFailureOffsetIntegrationTest` registra la invocacion fallida del recoverer simulado, espera la detencion automatica del listener y verifica que el offset original no avance.
+Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON, clasificacion y confirmacion de errores DLT. Las pruebas de persistencia usan H2. `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka, espera que el offset confirmado supere el offset de la segunda publicacion y valida que dos entregas del mismo evento identificado terminen en una sola fila H2. `KafkaRetryDltIntegrationTest` cuenta entregas reales, comprueba la recuperacion despues de dos fallos transitorios, publica conflictos permanentes en el DLT y verifica sus headers y offsets. `KafkaMessageFailureOffsetIntegrationTest` registra la invocacion fallida del recoverer simulado, espera la detencion automatica del listener y verifica que el offset original no avance. `KafkaDeserializationDltIntegrationTest` publica bytes reales con `ByteArraySerializer`, comprueba JSON mal formado, formas incompatibles, UUID invalido y texto plano byte a byte, valida metadata original, ignora tombstones y procesa un evento valido posterior. `KafkaDeserializationDltFailureIntegrationTest` simula el fallo del recoverer de deserializacion, espera la detencion y comprueba que el offset no avance.
 
-`MessageSchemaEvolutionTest` usa una base H2 en memoria separada. Crea el esquema anterior sin `event_id`, inserta dos filas, arranca Hibernate con `ddl-auto=update`, consulta `INFORMATION_SCHEMA` y verifica que las filas, IDs, contenidos, columna nullable y restriccion unica se conserven. No usa `~/test`.
+`MessageSchemaEvolutionTest` usa una base H2 en memoria separada. Crea el esquema anterior sin `event_id`, inserta dos filas, arranca Hibernate con `ddl-auto=update`, consulta `INFORMATION_SCHEMA` y verifica que las filas, IDs, contenidos, columna nullable y restriccion unica se conserven. No usa `~/test`. Las pruebas de deserializacion tambien sobrescriben el datasource con H2 en memoria y no requieren un broker Kafka externo.
 
 Ejecutar la suite:
 
@@ -216,7 +234,8 @@ Los logs de publicacion registran topic, particion y offset, pero no el contenid
 
 - La API REST `POST /api/messages` confirma solamente la publicacion Kafka; no ofrece seguimiento del consumo ni de la persistencia.
 - No se implementan transacciones Kafka/JPA ni exactly-once. La deduplicacion de persistencia por `eventId` no equivale a idempotencia HTTP completa.
-- Los errores de JSON y deserializacion quedan fuera de la Fase 3.2. Ocurren antes del listener tipado y no deben considerarse cubiertos por este DLT; se abordaran en la Fase 3.3 con `ErrorHandlingDeserializer` y un tratamiento de payload raw.
+- Las claves Kafka siguen usando `StringDeserializer`; la Fase 3.3-A no garantiza preservacion byte a byte de claves arbitrarias. El tratamiento de errores de clave queda pendiente.
+- No existe reprocesamiento automatico del DLT. La inspeccion de `test-topic.DESERIALIZATION.DLT` debe usar `ByteArrayDeserializer`, revisar metadata y decidir manualmente si el productor debe corregirse, el mensaje debe descartarse o se necesita una herramienta controlada de reprocesamiento.
 - La confirmacion del producer usa `acks=all`, `max.block.ms=5000`, `delivery.timeout.ms=10000` y `request.timeout.ms=5000`. El timeout de la API es configurable mediante `app.kafka.publication-timeout` y comienza con 10 segundos.
 - `eventId` se conserva en HTTP, Kafka y H2. La deduplicacion usa una restriccion unica de base de datos y compara el contenido ante conflictos; no cubre reintentos HTTP que generen IDs diferentes.
 - H2 se utiliza como persistencia local de demostracion.
