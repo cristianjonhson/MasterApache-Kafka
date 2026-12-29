@@ -1,6 +1,7 @@
 package cl.ApacheKafka.Proyecto.kafka;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 
@@ -27,6 +28,7 @@ import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.test.context.EmbeddedKafka;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.test.annotation.DirtiesContext;
 
 import cl.ApacheKafka.Proyecto.service.MessageService;
@@ -55,16 +57,27 @@ class KafkaMessageFailureOffsetIntegrationTest {
     @Value("${spring.embedded.kafka.brokers}")
     private String bootstrapServers;
 
+    @Value("${spring.kafka.consumer.group-id}")
+    private String consumerGroup;
+
     @MockBean
     private MessageService messageService;
 
+    @MockBean
+    private DeadLetterPublishingRecoverer deadLetterPublishingRecoverer;
+
     @Test
-    void doesNotCommitOffsetWhenPersistenceFails() throws Exception {
+    void stopsAutomaticallyAndDoesNotCommitOffsetWhenDltRecoveryFails() throws Exception {
         CountDownLatch persistenceFailure = new CountDownLatch(1);
+        CountDownLatch dltRecoveryFailure = new CountDownLatch(1);
         doAnswer(invocation -> {
             persistenceFailure.countDown();
             throw new IllegalStateException("controlled persistence failure");
         }).when(messageService).saveMessage(any(MessageEvent.class));
+        doAnswer(invocation -> {
+            dltRecoveryFailure.countDown();
+            throw new IllegalStateException("DLT unavailable");
+        }).when(deadLetterPublishingRecoverer).accept(any(), any(), any());
 
         SendResult<String, MessageEvent> result = producer.send(new MessageEvent("failure-message")).join();
         long failedOffset = result.getRecordMetadata().offset();
@@ -74,15 +87,16 @@ class KafkaMessageFailureOffsetIntegrationTest {
         assertThat(persistenceFailure.await(10, TimeUnit.SECONDS))
                 .as("the listener must observe the controlled persistence failure")
                 .isTrue();
+        assertThat(dltRecoveryFailure.await(10, TimeUnit.SECONDS))
+                .as("the DLT recoverer must be invoked and fail")
+                .isTrue();
 
         MessageListenerContainer container = listenerRegistry.getListenerContainer("message-kafka-consumer");
         assertThat(container).isNotNull();
 
-        CountDownLatch stopped = new CountDownLatch(1);
-        container.stop(stopped::countDown);
-        assertThat(stopped.await(10, TimeUnit.SECONDS))
-                .as("the listener container must stop before inspecting the committed offset")
-                .isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(container.isRunning())
+                .as("the listener container must stop automatically after DLT recovery fails")
+                .isFalse());
 
         OffsetAndMetadata committedOffset = committedOffset(topicPartition);
 
@@ -96,7 +110,7 @@ class KafkaMessageFailureOffsetIntegrationTest {
     private OffsetAndMetadata committedOffset(TopicPartition topicPartition) {
         Properties properties = new Properties();
         properties.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        properties.put(ConsumerConfig.GROUP_ID_CONFIG, "failure-consumer-group");
+        properties.put(ConsumerConfig.GROUP_ID_CONFIG, consumerGroup);
         properties.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         properties.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
         properties.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);

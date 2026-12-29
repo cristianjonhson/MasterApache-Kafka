@@ -76,11 +76,28 @@ spring.kafka.producer.properties.request.timeout.ms=5000
 spring.kafka.producer.properties.max.block.ms=5000
 app.kafka.topic-name=test-topic
 app.kafka.consumer-group=message-consumer-group
+app.kafka.topic-partitions=1
+app.kafka.dlt-topic=test-topic.DLT
+app.kafka.retry.initial-interval=1s
+app.kafka.retry.max-retries=2
+app.kafka.dlt-publication-timeout=5s
 app.kafka.publication-timeout=10s
 spring.mvc.async.request-timeout=11s
 ```
 
-El topic local se crea mediante Docker Compose. El consumer usa el mismo group configurado en `app.kafka.consumer-group`.
+El topic local y `test-topic.DLT` se crean mediante Docker Compose, ambos con una particion y replication factor 1. El DLT debe tener al menos tantas particiones como el topic de origen porque el recoverer conserva la particion original. La aplicacion no crea topics implicitamente; el entorno debe provisionar el topic original y su DLT antes de iniciar el consumer. El consumer usa el mismo group configurado en `app.kafka.consumer-group`.
+
+### Reintentos y DLT
+
+La Fase 3.2 usa `DefaultErrorHandler` de Spring Kafka 3.1.3 con un backoff exponencial acotado. La politica configurada es un intento inicial mas dos reintentos adicionales: la primera espera es 1 segundo y la segunda 2 segundos. `app.kafka.retry.max-retries=2` controla los reintentos adicionales; no habilita reintentos ilimitados.
+
+Solo las causas raiz `TransientDataAccessException` reciben esos reintentos. `MessageService.EventIdConflictException` y `DataIntegrityViolationException` son permanentes y se envian directamente al DLT. Las excepciones desconocidas no se reintentan en esta fase y tambien se recuperan en el DLT. La prueba Embedded Kafka cuenta las llamadas reales al servicio, por lo que diferencia el intento inicial de los reintentos adicionales.
+
+El DLT por defecto es `${app.kafka.topic-name}.DLT`. `DeadLetterPublishingRecoverer` conserva el `MessageEvent` y agrega headers con el topic, particion, offset, consumer group y la excepcion original. Los headers de stack trace y mensaje pueden contener detalles internos de la implementacion; no deben exponerse fuera de los operadores autorizados. Los logs de la aplicacion registran `eventId`, topic, particion, offset e intento, pero no el contenido completo.
+
+La recuperacion espera el resultado de `KafkaTemplate`, exige que el future no termine con error y usa `app.kafka.dlt-publication-timeout`. Invocar `send` sin esperar el future no se considera suficiente. Si el envio falla o vence el timeout, el recoverer informa el fallo y `RetryListener.recoveryFailed` solicita la detencion controlada del listener; el offset original no se confirma. Un timeout no demuestra que Kafka no haya recibido el mensaje; puede existir una copia en el DLT.
+
+Con `ack-mode=record`, el offset original solo avanza despues de una persistencia exitosa o despues de una publicacion DLT confirmada. Los registros siguientes de la misma particion quedan bloqueados mientras se ejecutan los reintentos. Si el proceso cae despues de publicar el DLT y antes de confirmar el offset original, el mensaje puede publicarse nuevamente en el DLT. No se garantiza exactly-once.
 
 ## Ejecucion local
 
@@ -119,7 +136,9 @@ mvn spring-boot:run
 
 ## Pruebas
 
-Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON y errores basicos. Las pruebas de persistencia usan H2. `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka y valida el flujo completo producer -> Kafka -> consumer -> service -> H2. `KafkaMessageFailureOffsetIntegrationTest` fuerza un fallo de persistencia, detiene el listener de forma coordinada y consulta el offset confirmado del consumer group.
+Las pruebas unitarias cubren producer, consumer, servicio, serializacion JSON, clasificacion y confirmacion de errores DLT. Las pruebas de persistencia usan H2. `KafkaMessageFlowIntegrationTest` utiliza Embedded Kafka, espera que el offset confirmado supere el offset de la segunda publicacion y valida que dos entregas del mismo evento identificado terminen en una sola fila H2. `KafkaRetryDltIntegrationTest` cuenta entregas reales, comprueba la recuperacion despues de dos fallos transitorios, publica conflictos permanentes en el DLT y verifica sus headers y offsets. `KafkaMessageFailureOffsetIntegrationTest` registra la invocacion fallida del recoverer simulado, espera la detencion automatica del listener y verifica que el offset original no avance.
+
+`MessageSchemaEvolutionTest` usa una base H2 en memoria separada. Crea el esquema anterior sin `event_id`, inserta dos filas, arranca Hibernate con `ddl-auto=update`, consulta `INFORMATION_SCHEMA` y verifica que las filas, IDs, contenidos, columna nullable y restriccion unica se conserven. No usa `~/test`.
 
 Ejecutar la suite:
 
@@ -188,21 +207,24 @@ Los logs de publicacion registran topic, particion y offset, pero no el contenid
 - Se usa `StringSerializer` para la clave y `JsonSerializer` para el valor.
 - Se centralizaron topic y consumer group en propiedades.
 - Se elimino el bean manual redundante del consumer.
-- El consumer desactiva auto-commit y usa `ack-mode=record`; si falla la persistencia, el error handler propaga la excepcion y la prueba de offset verifica que el commit observado no avance mas alla del mensaje fallido en el escenario probado.
+- El consumer desactiva auto-commit y usa `ack-mode=record`; si falla la persistencia, `RetryListener.recoveryFailed` solicita la detencion del listener cuando falla el recoverer y la prueba de offset verifica que el commit observado no avance mas alla del mensaje fallido en el escenario probado.
+- El consumer usa reintentos acotados y un DLT confirmado de forma sincronica. Un fallo del envio DLT detiene el listener y conserva el offset sin confirmar.
 - Se reemplazo la prueba inexistente del endpoint `/home` por pruebas de comportamiento real.
 - Se eliminaron dependencias Maven duplicadas o no utilizadas en esta fase.
 
 ## Limitaciones y trabajo pendiente
 
 - La API REST `POST /api/messages` confirma solamente la publicacion Kafka; no ofrece seguimiento del consumo ni de la persistencia.
-- No se implementan DLT, reintentos avanzados ni transacciones Kafka/JPA. La deduplicacion de persistencia por `eventId` no equivale a idempotencia HTTP completa.
+- No se implementan transacciones Kafka/JPA ni exactly-once. La deduplicacion de persistencia por `eventId` no equivale a idempotencia HTTP completa.
+- Los errores de JSON y deserializacion quedan fuera de la Fase 3.2. Ocurren antes del listener tipado y no deben considerarse cubiertos por este DLT; se abordaran en la Fase 3.3 con `ErrorHandlingDeserializer` y un tratamiento de payload raw.
 - La confirmacion del producer usa `acks=all`, `max.block.ms=5000`, `delivery.timeout.ms=10000` y `request.timeout.ms=5000`. El timeout de la API es configurable mediante `app.kafka.publication-timeout` y comienza con 10 segundos.
 - `eventId` se conserva en HTTP, Kafka y H2. La deduplicacion usa una restriccion unica de base de datos y compara el contenido ante conflictos; no cubre reintentos HTTP que generen IDs diferentes.
 - H2 se utiliza como persistencia local de demostracion.
 - Docker Compose conserva el stack historico basado en ZooKeeper.
 - No hay seguridad Kafka, observabilidad avanzada ni CI/CD en esta fase.
 - La prueba de offset demuestra el comportamiento del escenario controlado; no implica exactamente una vez ni ausencia de duplicados. La idempotencia sigue fuera del alcance.
-- La prueba de offset usa un latch para observar la entrada al servicio simulado antes de lanzar la excepcion y detiene el listener antes de consultar el offset. La API deprecated de consulta individual fue reemplazada por `committed(Set<TopicPartition>, Duration)`; la prueba no demuestra recuperacion general del error handler.
+- La prueba de offset usa latches para observar la entrada al servicio simulado y la invocacion fallida del recoverer; espera la detencion automatica antes de consultar el offset. La API deprecated de consulta individual fue reemplazada por `committed(Set<TopicPartition>, Duration)`; la prueba no demuestra recuperacion general del error handler ni publica realmente en el DLT.
+- Antes de iniciar una nueva version contra `~/test`, detener la aplicacion, liberar el lock de H2 y copiar `~/test.mv.db` y cualquier archivo auxiliar a una ubicacion de respaldo. Verificar que la copia puede abrirse; opcionalmente generar tambien un script SQL con la herramienta de H2. No ejecutar `ddl-auto=update` sobre la base persistente sin ese respaldo y sin repetir primero la prueba aislada de evolucion de esquema.
 
 ## Estado de la estabilizacion
 

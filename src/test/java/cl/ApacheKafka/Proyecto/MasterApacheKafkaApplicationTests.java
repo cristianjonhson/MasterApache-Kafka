@@ -10,7 +10,10 @@ import org.springframework.kafka.core.KafkaTemplate;
 
 import cl.ApacheKafka.Proyecto.kafka.MessageKafkaConsumer;
 
-@SpringBootTest(properties = "spring.kafka.listener.auto-startup=false")
+@SpringBootTest(properties = {
+        "spring.kafka.listener.auto-startup=false",
+        "spring.datasource.url=jdbc:h2:mem:application-context;DB_CLOSE_DELAY=-1"
+})
 class MasterApacheKafkaApplicationTests {
 
     @Autowired
