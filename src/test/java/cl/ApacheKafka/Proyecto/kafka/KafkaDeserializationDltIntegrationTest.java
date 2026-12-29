@@ -18,6 +18,7 @@ import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -72,6 +73,9 @@ class KafkaDeserializationDltIntegrationTest {
     @Value("${spring.embedded.kafka.brokers}")
     private String bootstrapServers;
 
+    @Value("${spring.kafka.consumer.group-id}")
+    private String consumerGroup;
+
     @MockBean
     private MessageService messageService;
 
@@ -105,6 +109,16 @@ class KafkaDeserializationDltIntegrationTest {
                 assertThat(headerInt(dltRecord, KafkaHeaders.DLT_ORIGINAL_PARTITION)).isEqualTo(source.partition());
                 assertThat(headerLong(dltRecord, KafkaHeaders.DLT_ORIGINAL_OFFSET)).isEqualTo(source.offset());
             }
+
+            RecordMetadata validMetadata = send("valid-key",
+                    "{\"content\":\"after invalid values\"}".getBytes(StandardCharsets.UTF_8));
+            verify(messageService, timeout(TimeUnit.SECONDS.toMillis(10)))
+                    .saveMessage(new MessageEvent("after invalid values"));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).untilAsserted(() -> {
+                OffsetAndMetadata committed = committedOffset(new TopicPartition(SOURCE_TOPIC, 0));
+                assertThat(committed).isNotNull();
+                assertThat(committed.offset()).isGreaterThan(validMetadata.offset());
+            });
         }
     }
 
@@ -172,5 +186,17 @@ class KafkaDeserializationDltIntegrationTest {
 
     private int headerInt(ConsumerRecord<?, ?> record, String name) {
         return ByteBuffer.wrap(record.headers().lastHeader(name).value()).getInt();
+    }
+
+    private OffsetAndMetadata committedOffset(TopicPartition topicPartition) {
+        Properties properties = new Properties();
+        properties.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        properties.put(ConsumerConfig.GROUP_ID_CONFIG, consumerGroup);
+        properties.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        properties.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        properties.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        try (KafkaConsumer<String, byte[]> consumer = new KafkaConsumer<>(properties)) {
+            return consumer.committed(Set.of(topicPartition), java.time.Duration.ofSeconds(5)).get(topicPartition);
+        }
     }
 }
