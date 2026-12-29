@@ -3,6 +3,7 @@ package cl.ApacheKafka.Proyecto.kafka;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.awaitility.Awaitility.await;
 
 import java.time.Duration;
 import java.util.Set;
@@ -63,7 +64,7 @@ class KafkaMessageFailureOffsetIntegrationTest {
     private DeadLetterPublishingRecoverer deadLetterPublishingRecoverer;
 
     @Test
-    void doesNotCommitOffsetWhenPersistenceFails() throws Exception {
+    void stopsAutomaticallyAndDoesNotCommitOffsetWhenDltRecoveryFails() throws Exception {
         CountDownLatch persistenceFailure = new CountDownLatch(1);
         doAnswer(invocation -> {
             persistenceFailure.countDown();
@@ -85,11 +86,9 @@ class KafkaMessageFailureOffsetIntegrationTest {
         MessageListenerContainer container = listenerRegistry.getListenerContainer("message-kafka-consumer");
         assertThat(container).isNotNull();
 
-        CountDownLatch stopped = new CountDownLatch(1);
-        container.stop(stopped::countDown);
-        assertThat(stopped.await(10, TimeUnit.SECONDS))
-                .as("the listener container must stop after DLT recovery fails")
-                .isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(container.isRunning())
+                .as("the listener container must stop automatically after DLT recovery fails")
+                .isFalse());
 
         OffsetAndMetadata committedOffset = committedOffset(topicPartition);
 

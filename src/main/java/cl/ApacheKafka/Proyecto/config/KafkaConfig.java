@@ -91,7 +91,7 @@ public class KafkaConfig {
         errorHandler.setBackOffFunction((record, exception) -> isTransientPersistenceFailure(exception)
                 ? transientBackOff(initialInterval, maxRetries)
                 : new org.springframework.util.backoff.FixedBackOff(0L, 0L));
-        errorHandler.setRetryListeners(new RetryLoggingListener());
+        errorHandler.setRetryListeners(new RetryLoggingListener(errorHandler));
         return errorHandler;
     }
 
@@ -115,6 +115,11 @@ public class KafkaConfig {
 
     private static final class RetryLoggingListener implements org.springframework.kafka.listener.RetryListener {
         private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(RetryLoggingListener.class);
+        private final StoppingAfterRecoveryFailureErrorHandler errorHandler;
+
+        private RetryLoggingListener(StoppingAfterRecoveryFailureErrorHandler errorHandler) {
+            this.errorHandler = errorHandler;
+        }
 
         @Override
         public void failedDelivery(org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record,
@@ -138,10 +143,14 @@ public class KafkaConfig {
                     record.topic(), record.partition(), record.offset(),
                     record.value() instanceof MessageEvent event ? event.eventId() : null,
                     recoveryException);
+            errorHandler.stopCurrentContainer();
         }
     }
 
     private static final class StoppingAfterRecoveryFailureErrorHandler extends DefaultErrorHandler {
+        private final ThreadLocal<org.springframework.kafka.listener.MessageListenerContainer> currentContainer =
+                new ThreadLocal<>();
+
         private StoppingAfterRecoveryFailureErrorHandler(ConsumerRecordRecoverer recoverer,
                 org.springframework.util.backoff.BackOff backOff) {
             super(recoverer, backOff);
@@ -151,11 +160,11 @@ public class KafkaConfig {
         public boolean handleOne(Exception exception, org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record,
                 org.apache.kafka.clients.consumer.Consumer<?, ?> consumer,
                 org.springframework.kafka.listener.MessageListenerContainer container) {
+            currentContainer.set(container);
             try {
                 return super.handleOne(exception, record, consumer, container);
-            } catch (RuntimeException recoveryFailure) {
-                stopContainer(container);
-                throw recoveryFailure;
+            } finally {
+                currentContainer.remove();
             }
         }
 
@@ -164,15 +173,21 @@ public class KafkaConfig {
                 java.util.List<org.apache.kafka.clients.consumer.ConsumerRecord<?, ?>> records,
                 org.apache.kafka.clients.consumer.Consumer<?, ?> consumer,
                 org.springframework.kafka.listener.MessageListenerContainer container) {
+            currentContainer.set(container);
             try {
                 super.handleRemaining(exception, records, consumer, container);
-            } catch (RuntimeException recoveryFailure) {
-                stopContainer(container);
-                throw recoveryFailure;
+            } finally {
+                currentContainer.remove();
             }
         }
 
-        private void stopContainer(org.springframework.kafka.listener.MessageListenerContainer container) {
+        private void stopCurrentContainer() {
+            org.springframework.kafka.listener.MessageListenerContainer container = currentContainer.get();
+            if (container == null) {
+                org.slf4j.LoggerFactory.getLogger(getClass()).error(
+                        "Could not stop Kafka listener after DLT failure because no container was bound");
+                return;
+            }
             try {
                 container.stop();
             } catch (RuntimeException stopFailure) {
